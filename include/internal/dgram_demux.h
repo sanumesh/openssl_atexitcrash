@@ -104,6 +104,17 @@ struct dgram_urxe_st {
 #define URXE_DEMUX_STATE_PENDING 1 /* on urx_pending list */
 #define URXE_DEMUX_STATE_ISSUED 2 /* on neither list */
 
+/* Maximum number of datagrams received in a single call (one batch). */
+#define DEMUX_MAX_MSGS_PER_CALL 32
+
+/*
+ * Free-list limit used by the DTLS listener: two receive batches, so one
+ * full batch can always be cached. Enforced by
+ * ossl_dgram_demux_release_urxe() once set with
+ * ossl_dgram_demux_set_max_free_urxe(); the default 0 is unbounded.
+ */
+#define DEMUX_MAX_FREE_URXE (2 * DEMUX_MAX_MSGS_PER_CALL)
+
 /* List structure tracking a queue of URXEs. */
 DEFINE_LIST_OF(urxe, DGRAM_URXE);
 typedef OSSL_LIST(urxe) DGRAM_URXE_LIST;
@@ -158,7 +169,9 @@ void ossl_dgram_demux_free(DGRAM_DEMUX *demux);
 
 /*
  * Changes the BIO which the demuxer reads from. This also sets the MTU if the
- * BIO supports querying the MTU.
+ * BIO supports querying the MTU. An MTU the BIO reports is used only if it is
+ * at least the minimum ossl_dgram_demux_set_mtu() accepts, and is limited to
+ * the largest UDP datagram, 65535 bytes.
  */
 void ossl_dgram_demux_set_bio(DGRAM_DEMUX *demux, BIO *net_bio);
 
@@ -167,6 +180,25 @@ void ossl_dgram_demux_set_bio(DGRAM_DEMUX *demux, BIO *net_bio);
  * Returns 1 on success, 0 if mtu is below minimum.
  */
 int ossl_dgram_demux_set_mtu(DGRAM_DEMUX *demux, unsigned int mtu);
+
+/**
+ * @brief Get the MTU the demuxer uses to receive datagrams.
+ * This is the size at which receive buffers are allocated.
+ * @param demux the demuxer to query
+ * @returns the MTU in bytes
+ */
+size_t ossl_dgram_demux_get_mtu(DGRAM_DEMUX *demux);
+
+/*
+ * Sets the maximum number of URXEs cached on the free list; 0 (the
+ * default) leaves it unbounded.
+ */
+void ossl_dgram_demux_set_max_free_urxe(DGRAM_DEMUX *demux, size_t max_free);
+
+/*
+ * Returns the number of URXEs currently cached on the free list.
+ */
+size_t ossl_dgram_demux_get_free_list_len(DGRAM_DEMUX *demux);
 
 /*
  * Set the default packet handler. This is called for every incoming datagram.
@@ -246,13 +278,13 @@ int ossl_dgram_demux_has_pending(const DGRAM_DEMUX *demux);
  * Accessor for URXE data buffer. This returns a pointer to the data buffer
  * that follows the URXE structure.
  */
-static ossl_unused ossl_inline unsigned char *
+static ossl_inline unsigned char *
 ossl_dgram_urxe_data(const DGRAM_URXE *e)
 {
     return (unsigned char *)&e[1];
 }
 
-static ossl_unused ossl_inline unsigned char *
+static ossl_inline unsigned char *
 ossl_dgram_urxe_data_end(const DGRAM_URXE *e)
 {
     return ossl_dgram_urxe_data(e) + e->data_len;

@@ -230,7 +230,7 @@ static int mu_set_ctx_params(void *vctx, const OSSL_PARAM params[])
             ctx->remaining = ctx->digest_len;
         else
             ERR_raise_data(ERR_LIB_PROV, PROV_R_INVALID_DIGEST,
-                "%s is not supported", p.digestname->data);
+                "%s is not supported", (char *)p.digestname->data);
         return ret;
     }
     return 1;
@@ -319,7 +319,7 @@ static int mu_final(void *vctx, uint8_t *out, size_t *outl, size_t outsz)
         if (outsz < len)
             return 0;
 
-        if (ctx->remaining != 0)
+        if (ctx->remaining != 0 || !check_init(ctx))
             return 0;
         if (!ossl_ml_dsa_mu_finalize(ctx->mdctx, out, len))
             return 0;

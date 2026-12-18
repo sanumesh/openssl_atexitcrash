@@ -19,6 +19,8 @@ on:
       - 'LICENSE.txt'
       - 'VERSION.dat'
   push:
+    branches-ignore:
+      - 'queue/**'  # tested by merge-queue.yml
   schedule:
     - cron: '35 02 * * *'
   workflow_dispatch:
@@ -35,6 +37,12 @@ on:
         description: 'Internal: openssl-ci-bot check-run ID. Leave empty for a normal manual run.'
         required: false
         type: string
+  workflow_call:
+    inputs:
+      merge_queue:
+        description: 'Set by merge-queue.yml when it calls this workflow.'
+        type: boolean
+        default: false
 
 # Keep in sync with openssl-ci-bot's run-name parser, and with the Actions statistics
 # collector that attributes CI load by parsing this same string. Both break silently.
@@ -42,7 +50,7 @@ run-name: >-
   ${{ github.event.inputs.pr && format('ci-dispatch pr={0} head={1} check_run_id={2}', github.event.inputs.pr, github.event.inputs.head_sha, github.event.inputs.check_run_id) || github.workflow }}
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.event.inputs.pr || github.run_id }}
+  group: riscv-more-cross-compiles.yml-${{ github.event.inputs.pr || github.run_id }}
   cancel-in-progress: true
 
 permissions:
@@ -59,15 +67,17 @@ jobs:
       check_run_id: ${{ inputs.check_run_id }}
 
   cross-compilation-riscv:
+    name: cross-compilation-riscv (${{ matrix.platform.label }})
     # pull request title contains 'riscv'
     # pull request title contains 'RISC-V'
     # pull request body contains '[riscv ci]'
     # push event commit message contains '[riscv ci]'
     # cron job
     # manual dispatch
+    # merge queue call
     needs: [validate-dispatch-inputs]
     if: >-
-      (contains(github.event.pull_request.title, 'riscv') || contains(github.event.pull_request.title, 'RISC-V') || contains(github.event.pull_request.body, '[riscv ci]') || contains(github.event.head_commit.message, '[riscv ci]') || (github.event_name == 'schedule' && github.repository == 'openssl/openssl') || github.event_name == 'workflow_dispatch') &&
+      (inputs.merge_queue || contains(github.event.pull_request.title, 'riscv') || contains(github.event.pull_request.title, 'RISC-V') || contains(github.event.pull_request.body, '[riscv ci]') || contains(github.event.head_commit.message, '[riscv ci]') || (github.event_name == 'schedule' && github.repository_owner == 'openssl') || github.event_name == 'workflow_dispatch') &&
       !cancelled() &&
       (needs.validate-dispatch-inputs.result == 'success' || needs.validate-dispatch-inputs.result == 'skipped')
     strategy:
@@ -86,6 +96,7 @@ jobs:
         #          to never run the tests, otherwise its value is passed to
         #          the "make test" command to allow selective disabling of
         #          tests.
+        #   label: short unique name for the entry, used in the job name.
         #   qemucpu: optional; string that describes CPU properties.
         #            The string will be used to set the QEMU_CPU variable.
         #   opensslcapsname: optional; string that describes the postfix of the
@@ -110,6 +121,7 @@ jobs:
             #   crypto/sha/asm/sha512-riscv64-zbb.pl
             #   crypto/sm3/asm/sm3-riscv64-zbb.pl
             arch: riscv64-linux-gnu,
+            label: zbb-zbc-zbkb-zknd-zkne,
             libs: libc6-dev-riscv64-cross,
             target: linux64-riscv64,
             fips: no,
@@ -120,6 +132,7 @@ jobs:
             # RV64GC ZBC ZBB, but without ZBKB
             #   crypto/modes/gcm128.c
             arch: riscv64-linux-gnu,
+            label: zbc-zbb,
             libs: libc6-dev-riscv64-cross,
             target: linux64-riscv64,
             fips: no,
@@ -130,6 +143,7 @@ jobs:
             # RV64GC ZBC, but without ZBB/ZBKB
             #   crypto/modes/gcm128.c
             arch: riscv64-linux-gnu,
+            label: zbc,
             libs: libc6-dev-riscv64-cross,
             target: linux64-riscv64,
             fips: no,
@@ -142,6 +156,7 @@ jobs:
             # For chacha20 vector-only path from #24069
             #   crypto/chacha/asm/chacha-riscv64-v-zbb.pl
             arch: riscv64-linux-gnu,
+            label: v-zbb,
             libs: libc6-dev-riscv64-cross,
             target: linux64-riscv64,
             fips: no,
@@ -152,6 +167,7 @@ jobs:
             # RV64GC V ZVKG, but without ZVKB
             #   crypto/modes/gcm128.c
             arch: riscv64-linux-gnu,
+            label: v-zvkg,
             libs: libc6-dev-riscv64-cross,
             target: linux64-riscv64,
             fips: no,
@@ -165,6 +181,7 @@ jobs:
             # RV64GC V ZVKB ZVBC, but without ZVKG
             #   crypto/modes/gcm128.c
             arch: riscv64-linux-gnu,
+            label: v-zvkb-zvbc,
             libs: libc6-dev-riscv64-cross,
             target: linux64-riscv64,
             fips: no,
@@ -181,6 +198,7 @@ jobs:
             #   providers/implementations/ciphers/cipher_aes_hw_rv64i.inc
             #   providers/implementations/ciphers/cipher_aes_gcm_hw_rv64i.inc
             arch: riscv64-linux-gnu,
+            label: v-zvkned,
             libs: libc6-dev-riscv64-cross,
             target: linux64-riscv64,
             fips: no,
@@ -201,6 +219,7 @@ jobs:
             #   crypto/sha/asm/sha256-riscv64-zvkb-zvknha_or_zvknhb.pl
             #   crypto/sha/asm/sha512-riscv64-zvkb-zvknhb.pl
             arch: riscv64-linux-gnu,
+            label: all-vlen128,
             libs: libc6-dev-riscv64-cross,
             target: linux64-riscv64,
             fips: no,
@@ -212,6 +231,7 @@ jobs:
             #   crypto/sha/asm/sha512-riscv64-zvkb-zvknhb.pl
             #   crypto/sm3/asm/sm3-riscv64-zvksh.pl
             arch: riscv64-linux-gnu,
+            label: all-vlen256,
             libs: libc6-dev-riscv64-cross,
             target: linux64-riscv64,
             fips: no,
@@ -223,6 +243,7 @@ jobs:
             #   crypto/sha/asm/sha512-riscv64-zvkb-zvknhb.pl
             #   crypto/sm3/asm/sm3-riscv64-zvksh.pl
             arch: riscv64-linux-gnu,
+            label: all-vlen512,
             libs: libc6-dev-riscv64-cross,
             target: linux64-riscv64,
             fips: no,
@@ -242,6 +263,7 @@ jobs:
             # zksh:
             #   crypto/sm3/sm3_local.h
             arch: riscv64-linux-gnu,
+            label: inlineasm,
             libs: libc6-dev-riscv64-cross,
             target: -march=rv64gc_zbb_zbkb_zknh_zksh linux64-riscv64,
             fips: no,
@@ -254,6 +276,7 @@ jobs:
             # V is absent so AT_HWCAP V bit is clear (VECTOR_CAPABLE=false).
             # The rv64 CPU model includes ZBB/ZBC/ZBS/ZBKB by default.
             arch: riscv64-linux-gnu,
+            label: novector-hwprobe,
             libs: libc6-dev-riscv64-cross,
             target: linux64-riscv64,
             fips: no,
@@ -267,6 +290,7 @@ jobs:
             # Forces the hwprobe_to_cap() code path (skipped when OPENSSL_riscvcap is set).
             # V is present so AT_HWCAP V bit is set (VECTOR_CAPABLE=true).
             arch: riscv64-linux-gnu,
+            label: v-zvkned-hwprobe,
             libs: libc6-dev-riscv64-cross,
             target: linux64-riscv64,
             fips: no,
@@ -279,7 +303,7 @@ jobs:
             capscheck: "_V",
           }
         ]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
     - name: install package repository
       if: matrix.platform.ppa != ''
@@ -367,7 +391,7 @@ jobs:
                   QEMU_LD_PREFIX=/usr/${{ matrix.platform.arch }}
     - name: save artifacts
       if: success() || failure()
-      uses: actions/upload-artifact@v5
+      uses: actions/upload-artifact@v6
       with:
         name: "cross-compiles-riscv@${{ matrix.platform.opensslcaps }}"
         path: artifacts.tar.gz

@@ -33,6 +33,7 @@
 #include <openssl/comp.h>
 #include "internal/comp.h"
 #include <openssl/ocsp.h>
+#include "internal/usdt.h"
 
 #define TICKET_NONCE_SIZE 8
 
@@ -79,6 +80,19 @@ static int ossl_statem_server13_read_transition(SSL_CONNECTION *s, int mt)
         st->hand_state = st->pre_ack_hand_state;
         if (mt == SSL3_MT_DUMMY)
             return 1;
+    }
+
+    /*
+     * An ACK may arrive before or between messages of the client's flight.
+     * Preserve the interrupted read state so CertificateVerify and Finished
+     * are still required, even if the ACK covers our entire flight.
+     */
+    if (SSL_CONNECTION_IS_DTLS13(s) && mt == DTLS13_MT_ACK
+        && s->hello_retry_request != SSL_HRR_PENDING
+        && dtls13_server_waiting_for_client_flight(st->hand_state)) {
+        st->pre_ack_hand_state = st->hand_state;
+        st->hand_state = TLS_ST_SR_ACK;
+        return 1;
     }
 
     /*
@@ -140,7 +154,20 @@ static int ossl_statem_server13_read_transition(SSL_CONNECTION *s, int mt)
 
     case TLS_ST_SR_COMP_CERT:
     case TLS_ST_SR_CERT:
-        if (!received_client_cert(s)) {
+        /*
+         * DTLS 1.3 only. A PHA response being read here can straddle our
+         * own still-unacknowledged KeyUpdate: datagram reordering can
+         * deliver that KeyUpdate's ACK in between the client's Certificate
+         * and its Finished. Accept it and resume this same read afterward,
+         * restored by the TLS_ST_SR_ACK handling at the top of this
+         * function.
+         */
+        if (mt == DTLS13_MT_ACK) {
+            st->pre_ack_hand_state = st->hand_state;
+            st->hand_state = TLS_ST_SR_ACK;
+            return 1;
+        }
+        if (st->no_cert_verify || !received_client_cert(s)) {
             if (mt == SSL3_MT_FINISHED) {
                 st->hand_state = TLS_ST_SR_FINISHED;
                 return 1;
@@ -154,6 +181,19 @@ static int ossl_statem_server13_read_transition(SSL_CONNECTION *s, int mt)
         break;
 
     case TLS_ST_SR_CERT_VRFY:
+        /*
+         * DTLS 1.3 only. A PHA response being read here can straddle our
+         * own still-unacknowledged KeyUpdate: datagram reordering can
+         * deliver that KeyUpdate's ACK in between the client's
+         * CertificateVerify and its Finished. Accept it and resume this
+         * same read afterward, restored by the TLS_ST_SR_ACK handling at
+         * the top of this function.
+         */
+        if (mt == DTLS13_MT_ACK) {
+            st->pre_ack_hand_state = st->hand_state;
+            st->hand_state = TLS_ST_SR_ACK;
+            return 1;
+        }
         if (mt == SSL3_MT_FINISHED) {
             st->hand_state = TLS_ST_SR_FINISHED;
             return 1;
@@ -166,6 +206,32 @@ static int ossl_statem_server13_read_transition(SSL_CONNECTION *s, int mt)
             st->pre_ack_hand_state = st->hand_state;
             st->hand_state = TLS_ST_SR_ACK;
             return 1;
+        }
+        /*
+         * DTLS 1.3 only. Our own KeyUpdate being outstanding does not stop
+         * the peer from independently sending a KeyUpdate of its own, or
+         * answering a CertificateRequest we already sent: these are
+         * separate reliability state machines (rfc9147 5.8.4) and must be
+         * accepted the same as if we were at TLS_ST_OK.
+         */
+        if (SSL_CONNECTION_IS_DTLS13(s) && st->hand_state == TLS_ST_SW_KEY_UPDATE) {
+            if (s->post_handshake_auth == SSL_PHA_REQUESTED) {
+                if (mt == SSL3_MT_CERTIFICATE) {
+                    st->hand_state = TLS_ST_SR_CERT;
+                    return 1;
+                }
+#ifndef OPENSSL_NO_COMP_ALG
+                if (mt == SSL3_MT_COMPRESSED_CERTIFICATE
+                    && s->ext.compress_certificate_sent) {
+                    st->hand_state = TLS_ST_SR_COMP_CERT;
+                    return 1;
+                }
+#endif
+            }
+            if (mt == SSL3_MT_KEY_UPDATE) {
+                st->hand_state = TLS_ST_SR_KEY_UPDATE;
+                return 1;
+            }
         }
         break;
 
@@ -406,12 +472,34 @@ static int get_compressed_certificate_alg(SSL_CONNECTION *sc)
     return TLSEXT_comp_cert_none;
 }
 
+int ossl_send_server_certificate(SSL_CONNECTION *s)
+{
+    /*
+     * TODO: certificate authentication with an external PSK (RFC 9973)
+     * makes "hit means no certificate" false here, in the state machine
+     * write transitions and in tls_construct_stoc_client_cert_type()
+     * (https://github.com/openssl/openssl/issues/33395)
+     */
+    if (s->hit)
+        return 0;
+
+    /* Anonymous, SRP and non-RSA PSK ciphers carry no certificate */
+    if (!SSL_CONNECTION_IS_VERSION13(s)
+        && (s->s3.tmp.new_cipher->algorithm_auth
+               & (SSL_aNULL | SSL_aSRP | SSL_aPSK))
+            != 0)
+        return 0;
+
+    return 1;
+}
+
 /*
  * Should we send a CertificateRequest message?
  *
  * Valid return values are:
  *   1: Yes
  *   0: No
+ *   -1: Would, but can't, due to a client_certificate_type mismatch.
  */
 int send_certificate_request(SSL_CONNECTION *s)
 {
@@ -449,9 +537,15 @@ int send_certificate_request(SSL_CONNECTION *s)
          * are omitted
          */
         && !(s->s3.tmp.new_cipher->algorithm_auth & SSL_aPSK)) {
+        /*
+         * Return -1 when actually receiving a client cert is optional, and not
+         * possible due to a client_certificate_type mismatch.
+         */
+        if (s->ext.client_cert_type_ctos == OSSL_CERT_TYPE_CTOS_ERROR
+            && !(s->verify_mode & SSL_VERIFY_FAIL_IF_NO_PEER_CERT))
+            return -1;
         return 1;
     }
-
     return 0;
 }
 
@@ -483,6 +577,7 @@ OCSP_RESPONSE *ossl_get_ocsp_response(SSL_CONNECTION *s, int chainidx)
     unsigned char md[EVP_MAX_MD_SIZE];
     const ASN1_INTEGER *certSerial;
     SSL_CTX *sctx = SSL_CONNECTION_GET_CTX(s);
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
 
     /*
      * In TLSv1.3 the caller gives the index of the certificate for which the
@@ -523,7 +618,7 @@ OCSP_RESPONSE *ossl_get_ocsp_response(SSL_CONNECTION *s, int chainidx)
              * Set a mark for the error queue here to be able to ignore errors
              * happening because of test cases.
              */
-            ERR_set_mark();
+            ERR_HANDLE_set_mark(&hdl);
             bs = OCSP_response_get1_basic(resp);
             if (bs != NULL && (sr = OCSP_resp_get0(bs, 0)) != NULL) {
                 /* use the first single response to get the algorithm used */
@@ -540,7 +635,7 @@ OCSP_RESPONSE *ossl_get_ocsp_response(SSL_CONNECTION *s, int chainidx)
 
                 if (cert_id_md == NULL) {
                     OCSP_BASICRESP_free(bs);
-                    ERR_clear_last_mark();
+                    ERR_HANDLE_clear_last_mark(&hdl);
                     return NULL;
                 }
 
@@ -552,7 +647,7 @@ OCSP_RESPONSE *ossl_get_ocsp_response(SSL_CONNECTION *s, int chainidx)
                     ASN1_OCTET_STRING_free(certIssuerNameHash);
                     OCSP_BASICRESP_free(bs);
                     EVP_MD_free(cert_id_md);
-                    ERR_clear_last_mark();
+                    ERR_HANDLE_clear_last_mark(&hdl);
                     return NULL;
                 }
 
@@ -589,7 +684,7 @@ OCSP_RESPONSE *ossl_get_ocsp_response(SSL_CONNECTION *s, int chainidx)
              * in a test case a response without a basic response is used the error set
              * could be ignored here
              */
-            ERR_pop_to_mark();
+            ERR_HANDLE_pop_to_mark(&hdl);
         }
     }
 #endif
@@ -621,6 +716,39 @@ static WRITE_TRAN ossl_statem_server13_write_transition(SSL_CONNECTION *s)
     }
 
     /*
+     * Resume a write we held back waiting on our own KeyUpdate.
+     * deferred_key_update_state holds the real continuation (e.g.
+     * TLS_ST_SW_SESSION_TICKET or TLS_ST_OK), not TLS_ST_SW_ACK itself, and
+     * is copied into deferred_ack_state only here, right before the
+     * TLS_ST_SW_ACK case below consumes it -- deferred_ack_state is also
+     * used by the ack_for_retransmit handling above, which can fire any
+     * number of times while this wait is still in progress, so the
+     * continuation is kept in the field that handling never touches until
+     * the moment it's actually needed.
+     *
+     * What it waits on before resuming depends on which continuation that
+     * is, matching whichever of the two TLS_ST_SR_FINISHED branches below
+     * deferred it: a parked TLS_ST_SW_SESSION_TICKET continuation needs the
+     * real write-key install to have completed (key_update_write_pending),
+     * since issuing that ticket bypasses the public SSL_new_session_ticket()
+     * API's own guard; a parked plain TLS_ST_OK continuation only needs our
+     * KeyUpdate's own ACK (dtls_has_unacked_key_update()), since going idle
+     * sends nothing by itself and every public entry point that could
+     * schedule something new from idle already refuses to while
+     * key_update_write_pending is set -- waiting for the full install there
+     * too would just delay ordinary application data for no reason.
+     */
+    if (st->deferred_key_update_state != TLS_ST_BEFORE
+        && (st->deferred_key_update_state == TLS_ST_SW_SESSION_TICKET
+                ? !s->d1->key_update_write_pending
+                : !dtls_has_unacked_key_update(s))) {
+        st->deferred_ack_state = st->deferred_key_update_state;
+        st->deferred_key_update_state = TLS_ST_BEFORE;
+        st->hand_state = TLS_ST_SW_ACK;
+        return WRITE_TRAN_CONTINUE;
+    }
+
+    /*
      * No case for TLS_ST_BEFORE, because at that stage we have not negotiated
      * TLSv1.3 yet, so that is handled by ossl_statem_server_write_transition()
      */
@@ -634,6 +762,15 @@ static WRITE_TRAN ossl_statem_server13_write_transition(SSL_CONNECTION *s)
     case TLS_ST_OK:
         if (s->key_update != SSL_KEY_UPDATE_NONE) {
             st->hand_state = TLS_ST_SW_KEY_UPDATE;
+            /*
+             * A reply owed to the peer's KeyUpdate is built here without
+             * going through a public API, so nothing else has checked that
+             * our own KeyUpdate's write-key install is still pending.
+             * Building another KeyUpdate now would reset that install. Wait
+             * in TLS_ST_SW_KEY_UPDATE, which resumes here once it completes.
+             */
+            if (SSL_CONNECTION_IS_DTLS13(s) && s->d1->key_update_write_pending)
+                return WRITE_TRAN_FINISHED;
             return WRITE_TRAN_CONTINUE;
         }
         if (s->post_handshake_auth == SSL_PHA_REQUEST_PENDING) {
@@ -671,7 +808,7 @@ static WRITE_TRAN ossl_statem_server13_write_transition(SSL_CONNECTION *s)
     case TLS_ST_SW_ENCRYPTED_EXTENSIONS:
         if (s->hit)
             st->hand_state = TLS_ST_SW_FINISHED;
-        else if (send_certificate_request(s))
+        else if (send_certificate_request(s) > 0)
             st->hand_state = TLS_ST_SW_CERT_REQ;
         else if (do_compressed_cert(s))
             st->hand_state = TLS_ST_SW_COMP_CERT;
@@ -724,6 +861,29 @@ static WRITE_TRAN ossl_statem_server13_write_transition(SSL_CONNECTION *s)
              */
             if (SSL_CONNECTION_IS_DTLS13(s)) {
                 st->deferred_ack_state = TLS_ST_OK;
+                if (dtls_has_unacked_key_update(s)) {
+                    /*
+                     * Going idle sends nothing by itself, and
+                     * SSL_new_session_ticket(), SSL_verify_client_post_handshake(),
+                     * and SSL_key_update() each already refuse to schedule
+                     * anything new while key_update_write_pending is set
+                     * (test_dtls13_pha_completion_eviction_blocks_new_actions()).
+                     * So this only needs our own KeyUpdate's ACK, not the
+                     * full write-key install -- key_update_write_pending can
+                     * stay set well after that ACK, behind some unrelated
+                     * predecessor, and would otherwise delay ordinary
+                     * application data for no reason.
+                     * Hold this ACK back rather than send it now. The
+                     * continuation (TLS_ST_OK) is saved in
+                     * deferred_key_update_state, not this TLS_ST_SR_FINISHED
+                     * state: re-entering TLS_ST_SR_FINISHED on resume would
+                     * rerun this whole case against post_handshake_auth/
+                     * ticket_expected state that may have since changed.
+                     */
+                    st->deferred_key_update_state = TLS_ST_OK;
+                    st->hand_state = TLS_ST_SW_KEY_UPDATE;
+                    return WRITE_TRAN_FINISHED;
+                }
                 st->hand_state = TLS_ST_SW_ACK;
             } else {
                 st->hand_state = TLS_ST_OK;
@@ -756,22 +916,58 @@ static WRITE_TRAN ossl_statem_server13_write_transition(SSL_CONNECTION *s)
          * resumption_count = 0), this implementation does not currently
          * interpret or enforce those parameters.
          *
-         * Also skip issuance when SSL_VERIFY_PEER is set with no sid_ctx
-         * configured: any ticket minted here would be rejected by
-         * ssl_get_prev_session() in that configuration.
+         * Also skip issuance when SSL_VERIFY_PEER is set and the session has
+         * no sid_ctx, see ssl_session_lacks_sid_ctx().
          */
         if (s->num_tickets <= s->sent_tickets
             || ((s->options & SSL_OP_NO_TICKET) != 0
-                && (SSL_CONNECTION_GET_CTX(s)->session_cache_mode & SSL_SESS_CACHE_SERVER)
+                && (s->session_ctx->session_cache_mode & SSL_SESS_CACHE_SERVER)
                     == 0)
             || s->ext.psk_kex_mode == TLSEXT_KEX_MODE_FLAG_NONE
-            || ((s->verify_mode & SSL_VERIFY_PEER) != 0 && s->sid_ctx_length == 0))
+            || ssl_session_lacks_sid_ctx(s))
             next_state = TLS_ST_OK;
         else
             next_state = TLS_ST_SW_SESSION_TICKET;
 
         if (SSL_CONNECTION_IS_DTLS13(s)) {
             st->deferred_ack_state = next_state;
+            /*
+             * next_state can be TLS_ST_SW_SESSION_TICKET or, if a ticket
+             * was expected but then suppressed above, plain TLS_ST_OK --
+             * and only the former actually needs to wait for our own
+             * KeyUpdate's write-key install. The automatic ticket reissue
+             * built here bypasses the public SSL_new_session_ticket() API
+             * guard entirely, so key_update_write_pending has to be
+             * enforced on this path directly: RFC 9147 section 8's new
+             * keys must not be used for anything else until the install
+             * completes, and key_update_write_pending -- not
+             * dtls_has_unacked_key_update() -- is what tracks that, since
+             * an earlier unrelated message (e.g. a prior ticket) can hold
+             * the install back even after the KeyUpdate itself is
+             * acknowledged. When next_state is plain TLS_ST_OK instead,
+             * this falls back to the same dtls_has_unacked_key_update()
+             * check as the no-ticket-expected branch above, for the same
+             * reason: going idle alone sends nothing, and every public API
+             * entry point that could schedule something new from idle
+             * already refuses to while key_update_write_pending is set.
+             */
+            if (next_state == TLS_ST_SW_SESSION_TICKET
+                    ? s->d1->key_update_write_pending != 0
+                    : dtls_has_unacked_key_update(s)) {
+                /*
+                 * Hold this ACK back rather than send it now. The real
+                 * continuation (next_state) is saved in
+                 * deferred_key_update_state, not this TLS_ST_SR_FINISHED
+                 * state: re-entering TLS_ST_SR_FINISHED on resume would
+                 * rerun this whole case, and post_handshake_auth has by
+                 * then moved past SSL_PHA_REQUESTED, so the
+                 * ticket-suppressing branch above would compute the wrong
+                 * continuation.
+                 */
+                st->deferred_key_update_state = next_state;
+                st->hand_state = TLS_ST_SW_KEY_UPDATE;
+                return WRITE_TRAN_FINISHED;
+            }
             st->hand_state = TLS_ST_SW_ACK;
         } else {
             st->hand_state = next_state;
@@ -780,17 +976,44 @@ static WRITE_TRAN ossl_statem_server13_write_transition(SSL_CONNECTION *s)
 
     case TLS_ST_SR_KEY_UPDATE:
         if (SSL_CONNECTION_IS_DTLS13(s)) {
-            st->deferred_ack_state = TLS_ST_OK;
+            /*
+             * RFC 9147 section 8's restriction is on using the new
+             * epoch's keys, not on sending at all. Our own KeyUpdate's
+             * write keys are not installed until its ACK arrives (see
+             * dtls_process_ack()), so this ACK can safely go out under
+             * our current, still-valid keys even while our own
+             * KeyUpdate is outstanding. If its write-key install hasn't
+             * completed yet, go back to waiting rather than reporting
+             * the connection idle: key_update_write_pending, not
+             * dtls_has_unacked_key_update(), is what tracks that -- the
+             * KeyUpdate can already be acknowledged while its install is
+             * still withheld behind an earlier, unrelated message, and
+             * reporting idle in that window would admit new
+             * post-handshake content under the old keys.
+             */
+            st->deferred_ack_state = s->d1->key_update_write_pending
+                ? TLS_ST_SW_KEY_UPDATE
+                : TLS_ST_OK;
             st->hand_state = TLS_ST_SW_ACK;
             return WRITE_TRAN_CONTINUE;
         }
         /* Fall through */
     case TLS_ST_SW_KEY_UPDATE:
-        if (SSL_CONNECTION_IS_DTLS13(s))
+        /*
+         * Parked here waiting for our own KeyUpdate's write-key install,
+         * which can complete as a side effect of acknowledging some
+         * entirely unrelated message (e.g. a retransmitted ticket) --
+         * nothing re-enters this function for that on its own, so this
+         * case has to notice it the next time it's reached instead of
+         * assuming key_update_write_pending is still set just because
+         * hand_state hasn't moved. Otherwise anything scheduled behind
+         * it (TLS_ST_OK's own key_update check below) would stay stuck
+         * here indefinitely once the install genuinely finishes.
+         */
+        if (SSL_CONNECTION_IS_DTLS13(s) && s->d1->key_update_write_pending)
             /* We wait for ACK */
             return WRITE_TRAN_FINISHED;
-        else
-            st->hand_state = TLS_ST_OK;
+        st->hand_state = TLS_ST_OK;
         return WRITE_TRAN_CONTINUE;
 
     case TLS_ST_SW_SESSION_TICKET:
@@ -818,6 +1041,15 @@ static WRITE_TRAN ossl_statem_server13_write_transition(SSL_CONNECTION *s)
         st->hand_state = st->deferred_ack_state;
         if (st->ack_for_retransmit) {
             st->ack_for_retransmit = 0;
+            return WRITE_TRAN_FINISHED;
+        }
+        if (st->hand_state == TLS_ST_SW_KEY_UPDATE) {
+            /*
+             * We are only here to resume waiting for our own KeyUpdate's
+             * ACK (see the TLS_ST_SR_KEY_UPDATE and TLS_ST_SR_FINISHED
+             * cases above) -- it was already sent, so this must not
+             * trigger constructing another one.
+             */
             return WRITE_TRAN_FINISHED;
         }
 
@@ -892,13 +1124,11 @@ WRITE_TRAN ossl_statem_server_write_transition(SSL_CONNECTION *s)
             else
                 st->hand_state = TLS_ST_SW_CHANGE;
         } else {
-            /* Check if it is anon DH or anon ECDH, */
-            /* normal PSK or SRP */
-            if (!(s->s3.tmp.new_cipher->algorithm_auth & (SSL_aNULL | SSL_aSRP | SSL_aPSK))) {
+            if (ossl_send_server_certificate(s)) {
                 st->hand_state = TLS_ST_SW_CERT;
             } else if (send_server_key_exchange(s)) {
                 st->hand_state = TLS_ST_SW_KEY_EXCH;
-            } else if (send_certificate_request(s)) {
+            } else if (send_certificate_request(s) > 0) {
                 st->hand_state = TLS_ST_SW_CERT_REQ;
             } else {
                 st->hand_state = TLS_ST_SW_SRVR_DONE;
@@ -921,7 +1151,7 @@ WRITE_TRAN ossl_statem_server_write_transition(SSL_CONNECTION *s)
         /* Fall through */
 
     case TLS_ST_SW_KEY_EXCH:
-        if (send_certificate_request(s)) {
+        if (send_certificate_request(s) > 0) {
             st->hand_state = TLS_ST_SW_CERT_REQ;
             return WRITE_TRAN_CONTINUE;
         }
@@ -1111,6 +1341,15 @@ WORK_STATE ossl_statem_server_pre_work(SSL_CONNECTION *s, WORK_STATE wst)
         /* Fall through */
 
     case TLS_ST_OK:
+        /*
+         * A message that arrived out of order may already be sitting fully
+         * received in the reassembly buffer, waiting on something earlier
+         * that we just finished processing in this same call. Loop back
+         * into reading instead of going idle, rather than stranding it
+         * until some unrelated new record happens to arrive later.
+         */
+        if (SSL_CONNECTION_IS_DTLS13(s) && dtls1_has_buffered_ready_message(s))
+            return WORK_FINISHED_SWAP;
         /* Calls SSLfatal() as required */
         return tls_finish_handshake(s, wst, 1, 1);
     }
@@ -1146,6 +1385,7 @@ WORK_STATE ossl_statem_server_post_work(SSL_CONNECTION *s, WORK_STATE wst)
 {
     OSSL_STATEM *st = &s->statem;
     SSL *ssl = SSL_CONNECTION_GET_SSL(s);
+    ERR_HANDLE *hdl = ERR_HANDLE_INITIALIZER;
 
     s->init_num = 0;
 
@@ -1244,14 +1484,13 @@ WORK_STATE ossl_statem_server_post_work(SSL_CONNECTION *s, WORK_STATE wst)
                 return WORK_ERROR;
             }
 
-            if (!SSL_CONNECTION_IS_DTLS13(s)
-                && s->ext.early_data != SSL_EARLY_DATA_ACCEPTED
+            if (SSL_CONNECTION_IS_DTLS13(s)) {
+                dtls13_hellos_done(s);
+            } else if (s->ext.early_data != SSL_EARLY_DATA_ACCEPTED
                 && !ssl->method->ssl3_enc->change_cipher_state(s,
                     SSL3_CC_HANDSHAKE | SSL3_CHANGE_CIPHER_SERVER_READ)) {
                 /* SSLfatal() already called */
                 return WORK_ERROR;
-            } else {
-                s->dtls13_process_hello = 1;
             }
             /*
              * We don't yet know whether the next record we are going to receive
@@ -1324,7 +1563,7 @@ WORK_STATE ossl_statem_server_post_work(SSL_CONNECTION *s, WORK_STATE wst)
         break;
 
     case TLS_ST_SW_ENCRYPTED_EXTENSIONS:
-        if (!s->hit && !send_certificate_request(s)) {
+        if (!s->hit && send_certificate_request(s) <= 0) {
             if (!SSL_CONNECTION_IS_VERSION13(s)
                 || (s->options & SSL_OP_NO_TX_CERTIFICATE_COMPRESSION) != 0)
                 s->ext.compress_certificate_from_peer[0] = TLSEXT_comp_cert_none;
@@ -1334,7 +1573,17 @@ WORK_STATE ossl_statem_server_post_work(SSL_CONNECTION *s, WORK_STATE wst)
     case TLS_ST_SW_KEY_UPDATE:
         if (statem_flush(s) != 1)
             return WORK_MORE_A;
-        if (!tls13_update_key(s, 1)) {
+        if (SSL_CONNECTION_IS_DTLS13(s)) {
+            /*
+             * RFC 9147 section 8: don't switch to the new write keys
+             * until this KeyUpdate has been acknowledged; keep using
+             * the current, still-valid keys until then. Installed from
+             * dtls_process_ack() once the ACK arrives.
+             */
+            s->d1->key_update_write_pending = 1;
+            s->d1->key_update_acked = 0;
+            s->d1->key_update_msg_seq = s->d1->w_msg.msg_seq;
+        } else if (!tls13_update_key(s, 1)) {
             /* SSLfatal() already called */
             return WORK_ERROR;
         }
@@ -1358,7 +1607,7 @@ WORK_STATE ossl_statem_server_post_work(SSL_CONNECTION *s, WORK_STATE wst)
 
             return WORK_MORE_A;
         }
-        ERR_clear_last_mark();
+        ERR_HANDLE_clear_last_mark(&hdl);
         break;
 
     case TLS_ST_SW_ACK:
@@ -1820,8 +2069,13 @@ MSG_PROCESS_RETURN tls_process_client_hello(SSL_CONNECTION *s, PACKET *pkt)
      * so we need to tee that up. The result of that calculation will be put in
      * the ServerHello.random (or ECH extension if HRR) to signal to the client
      * that ECH "worked."
+     * ECH is TLSv1.3 only, so none of this applies to a renegotiation, which
+     * we might yet refuse below. We don't support ECH with DTLS, and
+     * ossl_ech_get_ch_offsets() would misparse a DTLS ClientHello, as it
+     * doesn't know about the cookie.
      */
-    if (s->server && PACKET_remaining(pkt) != 0) {
+    if (s->server && !SSL_CONNECTION_IS_DTLS(s) && SSL_IS_FIRST_HANDSHAKE(s)
+        && PACKET_remaining(pkt) != 0) {
         int rv = 0, innerflag = OSSL_ECH_UNKNOWN_CH_TYPE;
         size_t startofsessid = 0, startofexts = 0, echoffset = 0;
         size_t outersnioffset = 0; /* offset to SNI in outer */
@@ -1830,6 +2084,15 @@ MSG_PROCESS_RETURN tls_process_client_hello(SSL_CONNECTION *s, PACKET *pkt)
 
         /* reset needed in case of HRR */
         s->ext.ech.ch_offsets_done = 0;
+        /*
+         * Only a ClientHello answering our HRR continues the inner transcript,
+         * any other starts it afresh.
+         */
+        if (s->hello_retry_request != SSL_HRR_PENDING) {
+            OPENSSL_free(s->ext.ech.transbuf);
+            s->ext.ech.transbuf = NULL;
+            s->ext.ech.transbuf_len = 0;
+        }
         rv = ossl_ech_get_ch_offsets(s, pkt, &startofsessid, &startofexts,
             &echoffset, &echtype, &innerflag,
             &outersnioffset);
@@ -1845,6 +2108,7 @@ MSG_PROCESS_RETURN tls_process_client_hello(SSL_CONNECTION *s, PACKET *pkt)
             s->ext.ech.backend = 1;
             s->ext.ech.attempted_type = TLSEXT_TYPE_ech;
             OPENSSL_free(s->ext.ech.innerch);
+            s->ext.ech.innerch = NULL;
             s->ext.ech.innerch_len = PACKET_remaining(pkt);
             if (PACKET_peek_bytes(pkt, &pbuf, s->ext.ech.innerch_len) != 1) {
                 SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
@@ -2068,7 +2332,68 @@ err:
     return MSG_PROCESS_ERROR;
 }
 
-static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
+/*
+ * Collect the ClientHello extensions again, after a callback that may have
+ * replaced the connection's CERT, by switching to another SSL_CTX with
+ * SSL_set_SSL_CTX(), or with SSL_copy_session_id().
+ *
+ * The collected extensions are indexed by the custom extensions of the CERT
+ * in use when they were collected, and the new CERT may have a different
+ * set.  Nothing is done when the CERT has not been replaced since they were
+ * last collected, or when neither set has any custom extensions.
+ *
+ * The built-in extensions keep their positions.  Those already parsed stay
+ * marked as parsed, so that they are not parsed a second time.
+ *
+ * Custom extensions do not keep their positions, and their parsed state is
+ * not carried over.  This must therefore not be called once any custom
+ * extension has been parsed, which first happens in
+ * tls_parse_all_extensions().
+ *
+ * It is called twice for each ClientHello: after the ClientHello callback,
+ * and again after the session lookup, immediately before
+ * tls_parse_all_extensions().  The collected extensions are freed when
+ * processing of the ClientHello ends, so it is not called after that.
+ *
+ * Returns 1 on success, or 0 on error with SSLfatal() already called.
+ */
+static int recollect_client_hello_exts(SSL_CONNECTION *s,
+    CLIENTHELLO_MSG *clienthello)
+{
+    PACKET extensions = clienthello->extensions;
+    void (*debug_cb)(SSL *, int, int, const unsigned char *, int, void *)
+        = s->ext.debug_cb;
+    RAW_EXTENSION *old = clienthello->pre_proc_exts;
+    size_t i;
+    int ret;
+
+    if (!clienthello->cert_replaced)
+        return 1;
+    clienthello->cert_replaced = 0;
+    if (clienthello->pre_proc_exts_len == TLSEXT_IDX_num_builtins
+        && s->cert->custext.meths_count == 0)
+        return 1;
+
+    clienthello->pre_proc_exts = NULL;
+    clienthello->pre_proc_exts_len = 0;
+    /*
+     * The first collection has already initialised the built-in extensions
+     * and passed the extensions to the debug callback.
+     */
+    s->ext.debug_cb = NULL;
+    ret = tls_collect_extensions(s, &extensions, SSL_EXT_CLIENT_HELLO,
+        &clienthello->pre_proc_exts,
+        &clienthello->pre_proc_exts_len, 0);
+    s->ext.debug_cb = debug_cb;
+    if (ret) {
+        for (i = 0; i < TLSEXT_IDX_num_builtins; i++)
+            clienthello->pre_proc_exts[i].parsed = old[i].parsed;
+    }
+    OPENSSL_free(old);
+    return ret;
+}
+
+static int early_post_process_client_hello(SSL_CONNECTION *s)
 {
     unsigned int j;
     int i, al = SSL_AD_INTERNAL_ERROR;
@@ -2076,15 +2401,22 @@ static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
     unsigned long id;
 #ifndef OPENSSL_NO_COMP
     SSL_COMP *comp = NULL;
+    const STACK_OF(SSL_COMP) *comp_methods;
 #endif
     const SSL_CIPHER *c;
     STACK_OF(SSL_CIPHER) *ciphers = NULL;
     STACK_OF(SSL_CIPHER) *scsvs = NULL;
     CLIENTHELLO_MSG *clienthello = s->clienthello;
     DOWNGRADE dgrd = DOWNGRADE_NONE;
+    /*
+     * After the ClientHello callback, sctx is used only to choose the DTLS
+     * cookie verifier, even if the callback has replaced the SSL_CTX. See
+     * tls_early_post_process_client_hello().
+     */
     SSL_CTX *sctx = SSL_CONNECTION_GET_CTX(s);
     SSL *ssl = SSL_CONNECTION_GET_SSL(s);
     SSL *ussl = SSL_CONNECTION_GET_USER_SSL(s);
+    unsigned char *snonce = s->s3.server_random;
 
     /* Finished parsing the ClientHello, now we can start processing it */
     /* Give the ClientHello callback a crack at things */
@@ -2101,6 +2433,16 @@ static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
             SSLfatal(s, al, SSL_R_CALLBACK_FAILED);
             goto err;
         }
+    }
+
+    /*
+     * The callback may have replaced the CERT with one that has a different
+     * set of custom extensions, possibly in an earlier call that returned
+     * SSL_CLIENT_HELLO_RETRY.
+     */
+    if (!recollect_client_hello_exts(s, clienthello)) {
+        /* SSLfatal() already called */
+        goto err;
     }
 
     /* Set up the client_random */
@@ -2122,6 +2464,8 @@ static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
         SSLfatal(s, SSL_AD_PROTOCOL_VERSION, protverr);
         goto err;
     }
+
+    OSSL_USDT_data(s, { "tls::protocol_version", OSSL_USDT_WORD(s->version) });
 
     /* TLSv1.3 specifies that a ClientHello must end on a record boundary */
     if (SSL_CONNECTION_IS_VERSION13(s)
@@ -2162,6 +2506,11 @@ static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
     }
 
     s->hit = 0;
+    /*
+     * Reset here, not in an extension init callback: those do not run for
+     * TLS 1.3-only extensions before the version is negotiated.
+     */
+    s->ext.psk_deferred = 0;
 
     if (!ssl_cache_cipherlist(s, &clienthello->ciphersuites)
         || !ossl_bytes_to_cipher_list(s, &clienthello->ciphersuites, &ciphers, &scsvs, 1)) {
@@ -2216,6 +2565,8 @@ static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
             goto err;
         }
         s->s3.tmp.new_cipher = cipher;
+
+        OSSL_USDT_data(s, { "tls::ciphersuite", OSSL_USDT_WORD(SSL_CIPHER_get_protocol_id(s->s3.tmp.new_cipher)) });
     }
 
     /* We need to do this before getting the session */
@@ -2223,6 +2574,39 @@ static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
             SSL_EXT_CLIENT_HELLO,
             clienthello->pre_proc_exts, NULL, 0)) {
         /* SSLfatal() already called */
+        goto err;
+    }
+
+    if (SSL_CONNECTION_IS_VERSION13(s)) {
+        memcpy(s->tmp_session_id, s->clienthello->session_id,
+            s->clienthello->session_id_len);
+        s->tmp_session_id_len = s->clienthello->session_id_len;
+
+        /*
+         * A stateless server reconstructs the transcript from the cookie,
+         * which must happen before the PSK binder is verified.
+         */
+        if (!tls_parse_extension(s, TLSEXT_IDX_cookie, SSL_EXT_CLIENT_HELLO,
+                clienthello->pre_proc_exts, NULL, 0)) {
+            /* SSLfatal() already called */
+            goto err;
+        }
+    }
+
+    /*
+     * Generate the server_random now. The protocol version (and hence any
+     * downgrade sentinel) is known, and the cheap structural checks on the
+     * ClientHello (cookie, record boundary, cipher list, SCSVs) have all
+     * passed, so we do not spend entropy on a ClientHello we are going to
+     * reject anyway. It must happen before the session lookup below, as the
+     * callbacks invoked from there on such as the session ticket callbacks,
+     * tls_session_secret_cb, the (D)TLSv1.3 PSK callbacks and the servername
+     * callback can observe the value via SSL_get_server_random(). Note that
+     * in the TLSv1.2 flow tls_session_secret_cb in particular needs it for
+     * SessionTicket key derivation.
+     */
+    if (ssl_fill_hello_random(s, 1, snonce, SSL3_RANDOM_SIZE, dgrd) <= 0) {
+        SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
         goto err;
     }
 
@@ -2262,12 +2646,6 @@ static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
                 goto err;
             }
         }
-    }
-
-    if (SSL_CONNECTION_IS_VERSION13(s)) {
-        memcpy(s->tmp_session_id, s->clienthello->session_id,
-            s->clienthello->session_id_len);
-        s->tmp_session_id_len = s->clienthello->session_id_len;
     }
 
     /*
@@ -2323,6 +2701,26 @@ static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
     if (s->options & SSL_OP_SAFARI_ECDHE_ECDSA_BUG)
         ssl_check_for_safari(s, clienthello);
 
+    /*
+     * The callbacks called since the extensions were last collected, such as
+     * the PSK callbacks and the ticket key and decrypt callbacks, may also
+     * have replaced the CERT.  No custom extension has been parsed yet.
+     */
+    if (!recollect_client_hello_exts(s, clienthello)) {
+        /* SSLfatal() already called */
+        goto err;
+    }
+
+    /*
+     * The parse below indexes the collected extensions by the custom
+     * extensions of the current CERT, so their numbers must agree.
+     */
+    if (!ossl_assert(clienthello->pre_proc_exts_len
+            == TLSEXT_IDX_num_builtins + s->cert->custext.meths_count)) {
+        SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+        goto err;
+    }
+
     /* TLS extensions */
     if (!tls_parse_all_extensions(s, SSL_EXT_CLIENT_HELLO,
             clienthello->pre_proc_exts, NULL, 0, 1)) {
@@ -2330,22 +2728,7 @@ static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
         goto err;
     }
 
-    /*
-     * Check if we want to use external pre-shared secret for this handshake
-     * for not reused session only. We need to generate server_random before
-     * calling tls_session_secret_cb in order to allow SessionTicket
-     * processing to use it in key derivation.
-     */
-    {
-        unsigned char *pos;
-        pos = s->s3.server_random;
-        if (ssl_fill_hello_random(s, 1, pos, SSL3_RANDOM_SIZE, dgrd) <= 0) {
-            SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
-            goto err;
-        }
-    }
-
-    if (!s->hit && !tls1_set_server_sigalgs(s)) {
+    if (!s->hit && !s->ext.psk_deferred && !tls1_set_server_sigalgs(s)) {
         /* SSLfatal() already called */
         goto err;
     }
@@ -2420,8 +2803,8 @@ static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
 
     /*
      * Worst case, we will use the NULL compression, but if we have other
-     * options, we will now look for them.  We have complen-1 compression
-     * algorithms from the client, starting at q.
+     * options, we will now look for them. Fetch the current context's methods
+     * after ssl_allow_compression(), which can invoke the security callback.
      */
     s->s3.tmp.new_compression = NULL;
     if (SSL_CONNECTION_IS_VERSION13(s)) {
@@ -2448,9 +2831,10 @@ static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
                 SSL_R_INCONSISTENT_COMPRESSION);
             goto err;
         }
-        /* Look for resumed compression method */
-        for (m = 0; m < sk_SSL_COMP_num(sctx->comp_methods); m++) {
-            comp = sk_SSL_COMP_value(sctx->comp_methods, m);
+        /* Look for the resumed compression method in the current SSL_CTX. */
+        comp_methods = SSL_CONNECTION_GET_CTX(s)->comp_methods;
+        for (m = 0; m < sk_SSL_COMP_num(comp_methods); m++) {
+            comp = sk_SSL_COMP_value(comp_methods, m);
             if (comp_id == comp->id) {
                 s->s3.tmp.new_compression = comp;
                 break;
@@ -2473,14 +2857,15 @@ static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
         }
     } else if (s->hit) {
         comp = NULL;
-    } else if (ssl_allow_compression(s) && sctx->comp_methods) {
+    } else if (ssl_allow_compression(s)
+        && (comp_methods = SSL_CONNECTION_GET_CTX(s)->comp_methods) != NULL) {
         /* See if we have a match */
         int m, nn, v, done = 0;
         unsigned int o;
 
-        nn = sk_SSL_COMP_num(sctx->comp_methods);
+        nn = sk_SSL_COMP_num(comp_methods);
         for (m = 0; m < nn; m++) {
-            comp = sk_SSL_COMP_value(sctx->comp_methods, m);
+            comp = sk_SSL_COMP_value(comp_methods, m);
             v = comp->id;
             for (o = 0; o < clienthello->compressions_len; o++) {
                 if (v == clienthello->compressions[o]) {
@@ -2544,6 +2929,30 @@ err:
     s->clienthello = NULL;
 
     return 0;
+}
+
+/*
+ * The callbacks run while the ClientHello is processed can replace the
+ * SSL_CTX with SSL_set_SSL_CTX() and free the one in use on entry. The
+ * reference taken here keeps that SSL_CTX alive until this call returns.
+ *
+ * Its verify callback checks the DTLS cookie: DTLSv1_listen() keeps no
+ * copy of the cookie in the connection, and the replacement SSL_CTX may
+ * have no verify callback. After SSL_CLIENT_HELLO_RETRY, the next call
+ * enters with the replacement SSL_CTX and uses its verify callback.
+ */
+static int tls_early_post_process_client_hello(SSL_CONNECTION *s)
+{
+    SSL_CTX *sctx = SSL_CONNECTION_GET_CTX(s);
+    int ret;
+
+    if (!SSL_CTX_up_ref(sctx)) {
+        SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+        return 0;
+    }
+    ret = early_post_process_client_hello(s);
+    SSL_CTX_free(sctx);
+    return ret;
 }
 
 /*
@@ -2702,12 +3111,26 @@ WORK_STATE tls_post_process_client_hello(SSL_CONNECTION *s, WORK_STATE wst)
     }
     if (wst == WORK_MORE_B) {
         if (!s->hit || SSL_CONNECTION_IS_VERSION13(s)) {
-            /* Let cert callback update server certificates if required */
-            if (!s->hit && s->cert->cert_cb != NULL) {
+            /*
+             * Let cert callback update server certificates if required. A
+             * deferred PSK gets a HelloRetryRequest, which needs no
+             * certificate, so the callback runs for the retried ClientHello.
+             */
+            if (!s->hit && !s->ext.psk_deferred && s->cert->cert_cb != NULL) {
                 int rv = s->cert->cert_cb(ussl, s->cert->cert_cb_arg);
 
                 if (rv == 0) {
-                    SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_R_CERT_CB_ERROR);
+                    /*
+                     * A callback failure is normally an internal error.  If
+                     * the client offered only unknown PSK identities and there
+                     * is no certificate to fall back on, use decrypt_error as
+                     * if a binder had failed.  See tls_parse_ctos_psk().  The
+                     * reason stays SSL_R_CERT_CB_ERROR.
+                     */
+                    if (s->ext.psk_unknown_identity && !ssl_has_any_cert(s))
+                        SSLfatal(s, SSL_AD_DECRYPT_ERROR, SSL_R_CERT_CB_ERROR);
+                    else
+                        SSLfatal(s, SSL_AD_INTERNAL_ERROR, SSL_R_CERT_CB_ERROR);
                     goto err;
                 }
                 if (rv < 0) {
@@ -2728,8 +3151,33 @@ WORK_STATE tls_post_process_client_hello(SSL_CONNECTION *s, WORK_STATE wst)
                     goto err;
                 }
                 s->s3.tmp.new_cipher = cipher;
+
+                OSSL_USDT_data(s, { "tls::ciphersuite", OSSL_USDT_WORD(SSL_CIPHER_get_protocol_id(s->s3.tmp.new_cipher)) });
             }
-            if (!s->hit) {
+            if (s->ext.psk_deferred) {
+                /*
+                 * final_key_share() has made the cookie HelloRetryRequest
+                 * the next message. It carries no certificate and no
+                 * signature, so a PSK-only server need not hold a
+                 * certificate for it, and the PSK may still resume. The
+                 * ClientHello that carries the valid cookie decides both.
+                 */
+                if (!ossl_assert(s->hello_retry_request == SSL_HRR_PENDING)) {
+                    SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+                    goto err;
+                }
+            } else if (!s->hit) {
+                if (s->ext.psk_unknown_identity && !ssl_has_any_cert(s)) {
+                    /*
+                     * No certificate to fall back on: use decrypt_error to
+                     * keep the alert the same as if the binder failed.
+                     * See RFC9846 Appendix F.6.  Note we make no attempt to
+                     * do this in constant time compared to verifying the
+                     * binder.  None of this code is constant time anyway.
+                     */
+                    SSLfatal(s, SSL_AD_DECRYPT_ERROR, SSL_R_NO_CERTIFICATE_SET);
+                    goto err;
+                }
                 if (!tls_choose_sigalg(s, 1)) {
                     /* SSLfatal already called */
                     goto err;
@@ -2747,6 +3195,8 @@ WORK_STATE tls_post_process_client_hello(SSL_CONNECTION *s, WORK_STATE wst)
         } else {
             /* Session-id reuse */
             s->s3.tmp.new_cipher = s->session->cipher;
+
+            OSSL_USDT_data(s, { "tls::ciphersuite", OSSL_USDT_WORD(SSL_CIPHER_get_protocol_id(s->s3.tmp.new_cipher)) });
         }
 
         /*
@@ -2805,11 +3255,20 @@ CON_FUNC_RETURN tls_construct_server_hello(SSL_CONNECTION *s, WPACKET *pkt)
         || (SSL_CONNECTION_IS_DTLS(s)
             && s->hello_retry_request == SSL_HRR_PENDING);
 
+    /*
+     * The session kept for a retried ClientHello (see tls_parse_ctos_psk())
+     * is not needed once the server answers with a real ServerHello.
+     */
+    if (s->hello_retry_request != SSL_HRR_PENDING) {
+        SSL_SESSION_free(s->ext.anti_replay_session);
+        s->ext.anti_replay_session = NULL;
+    }
+
     version = usetls13 ? TLS1_2_VERSION : (usedtls13 ? DTLS1_2_VERSION : s->version);
     if (!WPACKET_put_bytes_u16(pkt, version)
         /*
          * Random stuff. Filling of the server_random takes place in
-         * tls_process_client_hello()
+         * tls_early_post_process_client_hello()
          */
         || !WPACKET_memcpy(pkt,
             s->hello_retry_request == SSL_HRR_PENDING
@@ -2893,6 +3352,7 @@ CON_FUNC_RETURN tls_construct_server_hello(SSL_CONNECTION *s, WPACKET *pkt)
         SSL_SESSION_free(s->session);
         s->session = NULL;
         s->hit = 0;
+        s->ext.psk_deferred = 0;
 
         /*
          * Re-initialise the Transcript Hash. We're going to prepopulate it with
@@ -2972,9 +3432,13 @@ CON_FUNC_RETURN tls_construct_server_hello(SSL_CONNECTION *s, WPACKET *pkt)
 #ifndef OPENSSL_NO_ECH
     /*
      * Calculate the ECH-accept server random to indicate that
-     * we're accepting ECH, if that's the case
+     * we're accepting ECH, if that's the case. ECH is only confirmed
+     * if TLSv1.3 is negotiated (RFC 9849, section 7.2): below that
+     * the last 8 bytes of the server random may hold the downgrade
+     * sentinel, which must not be overwritten.
      */
     if (s->ext.ech.attempted_type == TLSEXT_TYPE_ech
+        && usetls13
         && (s->ext.ech.backend == 1
             || (s->ext.ech.es != NULL && s->ext.ech.success == 1))) {
         unsigned char acbuf[8];
@@ -3157,12 +3621,12 @@ CON_FUNC_RETURN tls_construct_server_key_exchange(SSL_CONNECTION *s,
 
             /* These BIGNUMs need to be freed when we're finished */
             freer = 1;
-            if (!EVP_PKEY_get_bn_param(s->s3.tmp.pkey, OSSL_PKEY_PARAM_FFC_P,
+            if (!EVP_PKEY_get_bn_param(s->s3.tmp.pkey, OSSL_PKEY_PARAM_ffc_p,
                     &r[0])
-                || !EVP_PKEY_get_bn_param(s->s3.tmp.pkey, OSSL_PKEY_PARAM_FFC_G,
+                || !EVP_PKEY_get_bn_param(s->s3.tmp.pkey, OSSL_PKEY_PARAM_ffc_g,
                     &r[1])
                 || !EVP_PKEY_get_bn_param(s->s3.tmp.pkey,
-                    OSSL_PKEY_PARAM_PUB_KEY, &r[2])) {
+                    OSSL_PKEY_PARAM_pub_key, &r[2])) {
                 SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
                 goto err;
             }
@@ -3385,6 +3849,20 @@ err:
 CON_FUNC_RETURN tls_construct_certificate_request(SSL_CONNECTION *s,
     WPACKET *pkt)
 {
+    static const uint32_t must_auth = SSL_VERIFY_FAIL_IF_NO_PEER_CERT | SSL_VERIFY_PEER;
+
+    /*
+     * Raise a fatal connection error (same as when the client declines the
+     * certificate request) on client_certificate_type mismatch when client
+     * certs are required, but can't possibly be exchanged.
+     */
+    if (s->ext.client_cert_type_ctos == OSSL_CERT_TYPE_CTOS_ERROR
+        && (s->verify_mode & must_auth) == must_auth) {
+        SSLfatal(s, SSL_AD_CERTIFICATE_REQUIRED,
+            SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE);
+        return CON_FUNC_ERROR;
+    }
+
     if (SSL_CONNECTION_IS_VERSION13(s)) {
         /* Send random context when doing post-handshake auth */
         if (s->post_handshake_auth == SSL_PHA_REQUEST_PENDING) {
@@ -3573,11 +4051,11 @@ static int tls_process_cke_rsa(SSL_CONNECTION *s, PACKET *pkt)
         goto err;
     }
 
-    *p++ = OSSL_PARAM_construct_uint(OSSL_ASYM_CIPHER_PARAM_TLS_CLIENT_VERSION,
+    *p++ = OSSL_PARAM_construct_uint(OSSL_ASYM_CIPHER_PARAM_tls_client_version,
         (unsigned int *)&s->client_version);
     if ((s->options & SSL_OP_TLS_ROLLBACK_BUG) != 0)
         *p++ = OSSL_PARAM_construct_uint(
-            OSSL_ASYM_CIPHER_PARAM_TLS_NEGOTIATED_VERSION,
+            OSSL_ASYM_CIPHER_PARAM_tls_negotiated_version,
             (unsigned int *)&s->version);
     *p++ = OSSL_PARAM_construct_end();
 
@@ -4087,6 +4565,32 @@ WORK_STATE tls_post_process_client_key_exchange(SSL_CONNECTION *s,
     return WORK_FINISHED_CONTINUE;
 }
 
+static void tls_clear_pending_client_identity(SSL_CONNECTION *sc)
+{
+    OSSL_STACK_OF_X509_free(sc->s3.tmp.pending_peer_chain);
+    sc->s3.tmp.pending_peer_chain = NULL;
+    EVP_PKEY_free(sc->s3.tmp.pending_peer_rpk);
+    sc->s3.tmp.pending_peer_rpk = NULL;
+}
+
+/*
+ * Clear old verification state before verifying fresh credentials, or after
+ * accepting an empty initial Certificate response. Empty PHA responses retain
+ * the previous state. Do not clear results produced by the new verification.
+ */
+static void tls_clear_client_verification_state(SSL_CONNECTION *sc, long verify_result)
+{
+    OSSL_STACK_OF_X509_free(sc->verified_chain);
+    sc->verified_chain = NULL;
+    X509_VERIFY_PARAM_move_peername(sc->param, NULL);
+    sc->dane.mdpth = -1;
+    sc->dane.pdpth = -1;
+    X509_free(sc->dane.mcert);
+    sc->dane.mcert = NULL;
+    sc->dane.mtlsa = NULL;
+    sc->verify_result = verify_result;
+}
+
 MSG_PROCESS_RETURN tls_process_client_rpk(SSL_CONNECTION *sc, PACKET *pkt)
 {
     EVP_PKEY *peer_rpk = NULL;
@@ -4097,8 +4601,10 @@ MSG_PROCESS_RETURN tls_process_client_rpk(SSL_CONNECTION *sc, PACKET *pkt)
     }
 
     /* Stash the parsed RPK; verification runs in the post-process step. */
-    EVP_PKEY_free(sc->session->peer_rpk);
-    sc->session->peer_rpk = peer_rpk;
+    tls_clear_pending_client_identity(sc);
+    sc->s3.tmp.pending_peer_rpk = peer_rpk;
+    if (peer_rpk != NULL)
+        tls_clear_client_verification_state(sc, X509_V_ERR_UNSPECIFIED);
 
     return MSG_PROCESS_CONTINUE_PROCESSING;
 }
@@ -4107,17 +4613,20 @@ MSG_PROCESS_RETURN tls_process_client_rpk(SSL_CONNECTION *sc, PACKET *pkt)
 static WORK_STATE tls_post_process_client_rpk(SSL_CONNECTION *sc,
     WORK_STATE wst)
 {
-    EVP_PKEY *peer_rpk = sc->session->peer_rpk;
+    EVP_PKEY *peer_rpk = sc->s3.tmp.pending_peer_rpk;
     SSL_SESSION *new_sess = NULL;
 
     (void)wst;
+
+    if (SSL_CONNECTION_IS_VERSION13(sc))
+        sc->statem.no_cert_verify = peer_rpk == NULL;
 
     if (peer_rpk == NULL) {
         if ((sc->verify_mode & SSL_VERIFY_FAIL_IF_NO_PEER_CERT)
             && (sc->verify_mode & SSL_VERIFY_PEER)) {
             SSLfatal(sc, SSL_AD_CERTIFICATE_REQUIRED,
                 SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE);
-            return WORK_ERROR;
+            goto err;
         }
     } else {
         int v_ok;
@@ -4132,7 +4641,7 @@ static WORK_STATE tls_post_process_client_rpk(SSL_CONNECTION *sc,
         if (v_ok <= 0) {
             SSLfatal(sc, ssl_x509err2alert(sc->verify_result),
                 SSL_R_CERTIFICATE_VERIFY_FAILED);
-            return WORK_ERROR;
+            goto err;
         }
     }
 
@@ -4140,26 +4649,25 @@ static WORK_STATE tls_post_process_client_rpk(SSL_CONNECTION *sc,
      * Sessions must be immutable once they go into the session cache. Otherwise
      * we can get multi-thread problems. Therefore we don't "update" sessions,
      * we replace them with a duplicate. Here, we need to do this every time
-     * a new RPK (or certificate) is received via post-handshake authentication,
-     * as the session may have already gone into the session cache.
+     * a PHA response is accepted, even if empty, because refreshed tickets
+     * will update the session's key and ID.
      */
     if (sc->post_handshake_auth == SSL_PHA_REQUESTED) {
         if ((new_sess = ssl_session_dup(sc->session, 0)) == NULL) {
             SSLfatal(sc, SSL_AD_INTERNAL_ERROR, ERR_R_MALLOC_FAILURE);
-            return WORK_ERROR;
+            goto err;
         }
 
         SSL_SESSION_free(sc->session);
         sc->session = new_sess;
     }
 
-    /* Ensure there is no peer/peer_chain */
-    X509_free(sc->session->peer);
-    sc->session->peer = NULL;
-    sk_X509_pop_free(sc->session->peer_chain, X509_free);
-    sc->session->peer_chain = NULL;
-
-    sc->session->verify_result = sc->verify_result;
+    if (peer_rpk != NULL || sc->post_handshake_auth != SSL_PHA_REQUESTED) {
+        if (peer_rpk == NULL)
+            tls_clear_client_verification_state(sc, X509_V_OK);
+        ossl_session_set0_peer(sc->session, NULL, peer_rpk, sc->verify_result);
+        sc->s3.tmp.pending_peer_rpk = NULL;
+    }
 
     /*
      * Freeze the handshake buffer. For <TLS1.3 we do this after the CKE
@@ -4168,7 +4676,7 @@ static WORK_STATE tls_post_process_client_rpk(SSL_CONNECTION *sc,
     if (SSL_CONNECTION_IS_VERSION13(sc)) {
         if (!ssl3_digest_cached_records(sc, 1)) {
             /* SSLfatal() already called */
-            return WORK_ERROR;
+            goto err;
         }
 
         /* Save the current hash state for when we receive the CertificateVerify */
@@ -4176,7 +4684,7 @@ static WORK_STATE tls_post_process_client_rpk(SSL_CONNECTION *sc,
                 sizeof(sc->cert_verify_hash),
                 &sc->cert_verify_hash_len)) {
             /* SSLfatal() already called */
-            return WORK_ERROR;
+            goto err;
         }
 
         /* resend session tickets */
@@ -4184,6 +4692,10 @@ static WORK_STATE tls_post_process_client_rpk(SSL_CONNECTION *sc,
     }
 
     return WORK_FINISHED_CONTINUE;
+
+err:
+    tls_clear_pending_client_identity(sc);
+    return WORK_ERROR;
 }
 
 MSG_PROCESS_RETURN tls_process_client_certificate(SSL_CONNECTION *s,
@@ -4289,8 +4801,10 @@ MSG_PROCESS_RETURN tls_process_client_certificate(SSL_CONNECTION *s,
      * Stash the parsed chain so that tls_post_process_client_certificate() can
      * run verification and may pause the handshake via SSL_set_retry_verify().
      */
-    OSSL_STACK_OF_X509_free(s->session->peer_chain);
-    s->session->peer_chain = sk;
+    tls_clear_pending_client_identity(s);
+    s->s3.tmp.pending_peer_chain = sk;
+    if (sk_X509_num(sk) > 0)
+        tls_clear_client_verification_state(s, X509_V_ERR_UNSPECIFIED);
 
     return MSG_PROCESS_CONTINUE_PROCESSING;
 
@@ -4301,8 +4815,8 @@ err:
 }
 
 /*
- * Verify s->session->peer_chain (parked by tls_process_client_certificate())
- * and finalize the peer cert / TLS 1.3 handshake-hash bookkeeping.
+ * Verify the parked chain from tls_process_client_certificate() and finalize
+ * the peer cert / TLS 1.3 handshake-hash bookkeeping.
  * Allows the verify callback to defer via SSL_set_retry_verify(), in which
  * case we return WORK_MORE_A and the state machine re-enters this function
  * once the application has supplied a verdict.
@@ -4313,30 +4827,37 @@ WORK_STATE tls_post_process_client_certificate(SSL_CONNECTION *s,
     STACK_OF(X509) *sk;
     SSL_SESSION *new_sess = NULL;
     EVP_PKEY *pkey;
-    int i;
+    int has_cert, i;
 
     if (s->ext.client_cert_type == TLSEXT_cert_type_rpk)
         return tls_post_process_client_rpk(s, wst);
 
-    sk = s->session->peer_chain;
+    sk = s->s3.tmp.pending_peer_chain;
     (void)wst;
 
-    if (sk == NULL || sk_X509_num(sk) <= 0) {
+    has_cert = sk != NULL && sk_X509_num(sk) > 0;
+    if (SSL_CONNECTION_IS_VERSION13(s))
+        s->statem.no_cert_verify = !has_cert;
+    if (!has_cert) {
         /* Fail only if we required a certificate */
         if ((s->verify_mode & SSL_VERIFY_PEER)
             && (s->verify_mode & SSL_VERIFY_FAIL_IF_NO_PEER_CERT)) {
             SSLfatal(s, SSL_AD_CERTIFICATE_REQUIRED,
                 SSL_R_PEER_DID_NOT_RETURN_A_CERTIFICATE);
-            return WORK_ERROR;
+            goto err;
         }
+
         /* No client certificate so digest cached records */
         if (s->s3.handshake_buffer && !ssl3_digest_cached_records(s, 0)) {
             /* SSLfatal() already called */
-            return WORK_ERROR;
+            goto err;
         }
     } else {
         if (s->rwstate == SSL_RETRY_VERIFY)
             s->rwstate = SSL_NOTHING;
+
+        OSSL_USDT_new_context(s, "tls::verify_cert_chain");
+
         i = ssl_verify_cert_chain(s, sk);
         if (i > 0 && s->rwstate == SSL_RETRY_VERIFY) {
             /*
@@ -4350,13 +4871,13 @@ WORK_STATE tls_post_process_client_certificate(SSL_CONNECTION *s,
         if (i <= 0) {
             SSLfatal(s, ssl_x509err2alert(s->verify_result),
                 SSL_R_CERTIFICATE_VERIFY_FAILED);
-            return WORK_ERROR;
+            goto err;
         }
         pkey = X509_get0_pubkey(sk_X509_value(sk, 0));
         if (pkey == NULL) {
             SSLfatal(s, SSL_AD_HANDSHAKE_FAILURE,
                 SSL_R_UNKNOWN_CERTIFICATE_TYPE);
-            return WORK_ERROR;
+            goto err;
         }
     }
 
@@ -4364,31 +4885,29 @@ WORK_STATE tls_post_process_client_certificate(SSL_CONNECTION *s,
      * Sessions must be immutable once they go into the session cache. Otherwise
      * we can get multi-thread problems. Therefore we don't "update" sessions,
      * we replace them with a duplicate. Here, we need to do this every time
-     * a new certificate is received via post-handshake authentication, as the
-     * session may have already gone into the session cache.
+     * a PHA response is accepted, even if empty, because refreshed tickets
+     * will update the session's key and ID.
      */
     if (s->post_handshake_auth == SSL_PHA_REQUESTED) {
         if ((new_sess = ssl_session_dup(s->session, 0)) == 0) {
             SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_SSL_LIB);
-            return WORK_ERROR;
+            goto err;
         }
 
         SSL_SESSION_free(s->session);
         s->session = new_sess;
-        /* peer_chain follows the session via ssl_session_dup(); refresh sk. */
-        sk = s->session->peer_chain;
     }
 
-    if (sk != NULL && sk_X509_num(sk) > 0) {
-        X509_free(s->session->peer);
-        /* Server keeps the EE cert in session->peer; peer_chain holds issuers only. */
-        s->session->peer = sk_X509_shift(sk);
-        s->session->verify_result = s->verify_result;
+    if (!has_cert) {
+        tls_clear_pending_client_identity(s);
+        sk = NULL;
+        if (s->post_handshake_auth != SSL_PHA_REQUESTED)
+            tls_clear_client_verification_state(s, X509_V_OK);
     }
-
-    /* Ensure there is no RPK */
-    EVP_PKEY_free(s->session->peer_rpk);
-    s->session->peer_rpk = NULL;
+    if (has_cert || s->post_handshake_auth != SSL_PHA_REQUESTED) {
+        ossl_session_set0_peer(s->session, sk, NULL, s->verify_result);
+        s->s3.tmp.pending_peer_chain = NULL;
+    }
 
     /*
      * Freeze the handshake buffer. For <TLS1.3 we do this after the CKE
@@ -4396,7 +4915,7 @@ WORK_STATE tls_post_process_client_certificate(SSL_CONNECTION *s,
      */
     if (SSL_CONNECTION_IS_VERSION13(s) && !ssl3_digest_cached_records(s, 1)) {
         /* SSLfatal() already called */
-        return WORK_ERROR;
+        goto err;
     }
 
     /* Save the current hash state for when we receive the CertificateVerify */
@@ -4405,7 +4924,7 @@ WORK_STATE tls_post_process_client_certificate(SSL_CONNECTION *s,
                 sizeof(s->cert_verify_hash),
                 &s->cert_verify_hash_len)) {
             /* SSLfatal() already called */
-            return WORK_ERROR;
+            goto err;
         }
 
         /* Resend session tickets */
@@ -4413,6 +4932,10 @@ WORK_STATE tls_post_process_client_certificate(SSL_CONNECTION *s,
     }
 
     return WORK_FINISHED_CONTINUE;
+
+err:
+    tls_clear_pending_client_identity(s);
+    return WORK_ERROR;
 }
 
 #ifndef OPENSSL_NO_COMP_ALG

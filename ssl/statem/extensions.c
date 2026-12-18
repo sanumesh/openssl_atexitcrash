@@ -90,6 +90,7 @@ static int init_etm(SSL_CONNECTION *s, unsigned int context);
 static int init_ems(SSL_CONNECTION *s, unsigned int context);
 static int final_ems(SSL_CONNECTION *s, unsigned int context, int sent);
 static int init_psk_kex_modes(SSL_CONNECTION *s, unsigned int context);
+static int init_psk(SSL_CONNECTION *s, unsigned int context);
 static int final_key_share(SSL_CONNECTION *s, unsigned int context, int sent);
 #ifndef OPENSSL_NO_SRTP
 static int init_srtp(SSL_CONNECTION *s, unsigned int context);
@@ -482,8 +483,8 @@ static const EXTENSION_DEFINITION ext_defs[] = {
         SSL_EXT_CLIENT_HELLO | SSL_EXT_TLS1_3_SERVER_HELLO
             | SSL_EXT_TLS1_3_ONLY,
         OSSL_ECH_HANDLING_CALL_BOTH,
-        NULL, tls_parse_ctos_psk, tls_parse_stoc_psk, tls_construct_stoc_psk,
-        tls_construct_ctos_psk, final_psk }
+        init_psk, tls_parse_ctos_psk, tls_parse_stoc_psk,
+        tls_construct_stoc_psk, tls_construct_ctos_psk, final_psk }
 };
 
 #ifndef OPENSSL_NO_ECH
@@ -879,7 +880,9 @@ int extension_is_relevant(SSL_CONNECTION *s, unsigned int extctx,
         || (!is_version13 && (extctx & SSL_EXT_TLS1_3_ONLY) != 0
             && (thisctx & SSL_EXT_CLIENT_HELLO) == 0)
         || (s->server && !is_version13 && (extctx & SSL_EXT_TLS1_3_ONLY) != 0)
-        || (s->hit && (extctx & SSL_EXT_IGNORE_ON_RESUMPTION) != 0))
+        /* A deferred PSK may still resume, see tls_parse_ctos_psk() */
+        || ((s->hit || s->ext.psk_deferred)
+            && (extctx & SSL_EXT_IGNORE_ON_RESUMPTION) != 0))
         return 0;
     return 1;
 }
@@ -1187,7 +1190,14 @@ int tls_construct_extensions(SSL_CONNECTION *s, WPACKET *pkt,
 
     /* Add custom extensions first */
 #ifndef OPENSSL_NO_ECH
-    if ((context & SSL_EXT_CLIENT_HELLO) != 0 && s->ext.ech.attempted == 0)
+    /*
+     * With ECH, the outer ClientHello reuses the custom extensions added
+     * to the inner one, so only reset their flags for the inner. That has
+     * to happen for every inner, as after a HelloRetryRequest the flags
+     * would still be set from the first ClientHello.
+     */
+    if ((context & SSL_EXT_CLIENT_HELLO) != 0
+        && (s->ext.ech.attempted == 0 || s->ext.ech.ch_depth == 1))
         /* On the server side with initialise during ClientHello parsing */
         custom_ext_init(&s->cert->custext);
 #else
@@ -1383,6 +1393,12 @@ static int final_server_name(SSL_CONNECTION *s, unsigned int context, int sent)
             s->session_ctx->ext.servername_arg);
 
     /*
+     * The callback may have called SSL_set_SSL_CTX(), which can free the
+     * context we started with. Use the current one from here on.
+     */
+    sctx = SSL_CONNECTION_GET_CTX(s);
+
+    /*
      * For servers, propagate the SNI hostname from the temporary
      * storage in the SSL to the persistent SSL_SESSION, now that we
      * know we accepted it.
@@ -1407,7 +1423,7 @@ static int final_server_name(SSL_CONNECTION *s, unsigned int context, int sent)
      * context, to avoid the confusing situation of having sess_accept_good
      * exceed sess_accept (zero) for the new context.
      */
-    if (SSL_IS_FIRST_HANDSHAKE(s) && sctx != s->session_ctx
+    if (s->server && SSL_IS_FIRST_HANDSHAKE(s) && sctx != s->session_ctx
         && s->hello_retry_request == SSL_HRR_NONE) {
         ssl_tsan_counter(sctx, &sctx->stats.sess_accept);
         ssl_tsan_decr(s->session_ctx, &s->session_ctx->stats.sess_accept);
@@ -1431,7 +1447,7 @@ static int final_server_name(SSL_CONNECTION *s, unsigned int context, int sent)
                 ss->ext.tick_lifetime_hint = 0;
                 ss->ext.tick_age_add = 0;
                 if (!ssl_generate_session_id(s, ss)) {
-                    SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+                    /* SSLfatal() already called */
                     return 0;
                 }
             } else {
@@ -1678,7 +1694,8 @@ static int init_srtp(SSL_CONNECTION *s, unsigned int context)
 
 static int final_sig_algs(SSL_CONNECTION *s, unsigned int context, int sent)
 {
-    if (!sent && SSL_CONNECTION_IS_VERSION13(s) && !s->hit) {
+    if (!sent && SSL_CONNECTION_IS_VERSION13(s) && !s->hit
+        && !s->ext.psk_deferred) {
         SSLfatal(s, TLS13_AD_MISSING_EXTENSION,
             SSL_R_MISSING_SIGALGS_EXTENSION);
         return 0;
@@ -1699,9 +1716,39 @@ static int final_supported_versions(SSL_CONNECTION *s, unsigned int context,
     return 1;
 }
 
+/* Is a HelloRetryRequest cookie required before the handshake can proceed? */
+int tls_hrr_cookie_required(const SSL_CONNECTION *s)
+{
+    if ((s->s3.flags & TLS1_FLAGS_STATELESS) != 0)
+        return 1;
+
+    return SSL_CONNECTION_IS_DTLS(s)
+        && (s->options & SSL_OP_COOKIE_EXCHANGE) != 0;
+}
+
+/*
+ * Is a DTLS 1.3 server still waiting for a valid HelloRetryRequest cookie?
+ * See final_key_share(): a ClientHello processed in that state is answered by
+ * a HelloRetryRequest or fails.
+ */
+int tls_hrr_cookie_pending(const SSL_CONNECTION *s)
+{
+    return SSL_CONNECTION_IS_DTLS13(s)
+        && tls_hrr_cookie_required(s)
+        && !s->ext.cookieok;
+}
+
 static int final_key_share(SSL_CONNECTION *s, unsigned int context, int sent)
 {
 #if !(defined(OPENSSL_NO_TLS1_3) && defined(OPENSSL_NO_DTLS1_3))
+    /*
+     * A deferred PSK is looked up only for the retried ClientHello, so it
+     * gets the cookie HelloRetryRequest even if a callback, such as the
+     * servername callback, has cleared SSL_OP_COOKIE_EXCHANGE since.
+     */
+    const int cookie_hrr = s->ext.psk_deferred
+        || (tls_hrr_cookie_required(s) && !s->ext.cookieok);
+
     if (!SSL_CONNECTION_IS_VERSION13(s))
         return 1;
 
@@ -1722,12 +1769,18 @@ static int final_key_share(SSL_CONNECTION *s, unsigned int context, int sent)
      */
     if (!s->server
         && !sent) {
-        if ((s->ext.psk_kex_mode & TLSEXT_KEX_MODE_FLAG_KE) == 0) {
-            SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_R_NO_SUITABLE_KEY_SHARE);
-            return 0;
-        }
+        /*
+         * In a full handshake the ServerHello must carry a key_share, so its
+         * absence is a missing_extension alert (RFC 8446, sections 4.2.8
+         * and 6.2). Only when resuming may the server legitimately omit it,
+         * and then only if we offered psk_ke.
+         */
         if (!s->hit) {
             SSLfatal(s, SSL_AD_MISSING_EXTENSION, SSL_R_NO_SUITABLE_KEY_SHARE);
+            return 0;
+        }
+        if ((s->ext.psk_kex_mode & TLSEXT_KEX_MODE_FLAG_KE) == 0) {
+            SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_R_NO_SUITABLE_KEY_SHARE);
             return 0;
         }
     }
@@ -1739,7 +1792,7 @@ static int final_key_share(SSL_CONNECTION *s, unsigned int context, int sent)
      *         we have a suitable key_share
      *     THEN
      *         IF
-     *             we are stateless AND we have no cookie
+     *             a cookie is required AND we have no cookie
      *         THEN
      *             send a HelloRetryRequest
      *     ELSE
@@ -1761,7 +1814,7 @@ static int final_key_share(SSL_CONNECTION *s, unsigned int context, int sent)
      *         THEN
      *             fail
      *         ELSE IF
-     *             we are stateless AND we have no cookie
+     *             a cookie is required AND we have no cookie
      *         THEN
      *             send a HelloRetryRequest
      */
@@ -1783,17 +1836,25 @@ static int final_key_share(SSL_CONNECTION *s, unsigned int context, int sent)
             }
         }
 
+        /*
+         * A key_share kept from the first ClientHello, or a group selected by
+         * the HelloRetryRequest, must not outlive a retried ClientHello that
+         * has no key_share. With a PSK-only key exchange the handshake secret
+         * would never be generated, or EncryptedExtensions would carry
+         * supported_groups.
+         */
+        if (!sent) {
+            EVP_PKEY_free(s->s3.peer_tmp);
+            s->s3.peer_tmp = NULL;
+            s->s3.group_id = 0;
+        }
+
         if (s->s3.peer_tmp != NULL) {
             /* We have a suitable key_share */
-            if ((s->s3.flags & TLS1_FLAGS_STATELESS) != 0
-                && !s->ext.cookieok) {
-                if (!ossl_assert(s->hello_retry_request == SSL_HRR_NONE)) {
-                    /*
-                     * If we are stateless then we wouldn't know about any
-                     * previously sent HRR - so how can this be anything other
-                     * than 0?
-                     */
-                    SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+            if (cookie_hrr) {
+                if (s->hello_retry_request != SSL_HRR_NONE) {
+                    /* We already sent an HRR and still have no valid cookie */
+                    SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_R_COOKIE_MISMATCH);
                     return 0;
                 }
                 s->hello_retry_request = SSL_HRR_PENDING;
@@ -1813,7 +1874,12 @@ static int final_key_share(SSL_CONNECTION *s, unsigned int context, int sent)
                     return 1;
                 }
             }
-            if (!s->hit
+            /*
+             * A PSK deferred by tls_parse_ctos_psk() until the cookie is
+             * valid may still allow a PSK-only key exchange, so it gets the
+             * cookie HelloRetryRequest below like a PSK that is found.
+             */
+            if ((!s->hit && !s->ext.psk_deferred)
                 || (s->ext.psk_kex_mode & TLSEXT_KEX_MODE_FLAG_KE) == 0) {
                 /* Nothing left we can do - just fail */
                 SSLfatal(s, sent ? SSL_AD_HANDSHAKE_FAILURE : SSL_AD_MISSING_EXTENSION,
@@ -1821,15 +1887,10 @@ static int final_key_share(SSL_CONNECTION *s, unsigned int context, int sent)
                 return 0;
             }
 
-            if ((s->s3.flags & TLS1_FLAGS_STATELESS) != 0
-                && !s->ext.cookieok) {
-                if (!ossl_assert(s->hello_retry_request == SSL_HRR_NONE)) {
-                    /*
-                     * If we are stateless then we wouldn't know about any
-                     * previously sent HRR - so how can this be anything other
-                     * than 0?
-                     */
-                    SSLfatal(s, SSL_AD_INTERNAL_ERROR, ERR_R_INTERNAL_ERROR);
+            if (cookie_hrr) {
+                if (s->hello_retry_request != SSL_HRR_NONE) {
+                    /* We already sent an HRR and still have no valid cookie */
+                    SSLfatal(s, SSL_AD_ILLEGAL_PARAMETER, SSL_R_COOKIE_MISMATCH);
                     return 0;
                 }
                 s->hello_retry_request = SSL_HRR_PENDING;
@@ -1861,6 +1922,17 @@ static int final_key_share(SSL_CONNECTION *s, unsigned int context, int sent)
 static int init_psk_kex_modes(SSL_CONNECTION *s, unsigned int context)
 {
     s->ext.psk_kex_mode = TLSEXT_KEX_MODE_FLAG_NONE;
+    return 1;
+}
+
+/*
+ * Forget that the previous ClientHello offered no PSK identity known to the
+ * server.  The ClientHello sent in response to a HelloRetryRequest may have no
+ * pre_shared_key extension, and tls_parse_ctos_psk() is then not called.
+ */
+static int init_psk(SSL_CONNECTION *s, unsigned int context)
+{
+    s->ext.psk_unknown_identity = 0;
     return 1;
 }
 
@@ -2094,7 +2166,7 @@ int tls_psk_do_binder(SSL_CONNECTION *s, const EVP_MD *md,
         binderout = tmpbinder;
 
     if (sctx->propq != NULL)
-        params[0] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_PROPERTIES,
+        params[0] = OSSL_PARAM_construct_utf8_string(OSSL_MAC_PARAM_properties,
             (char *)sctx->propq, 0);
     bindersize = hashsize;
     if (EVP_DigestSignInit_ex(mctx, NULL, EVP_MD_get0_name(md), sctx->libctx,
